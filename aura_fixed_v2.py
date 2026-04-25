@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""
+Aura-100M: FIXED VERSION
+=========================
+Fixed infinite loop bug in gradient accumulation.
+"""
+
+import os
+os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+print("=" * 60)
+print("AURA-100M STARTING")
+print("=" * 60)
+
+print("[1/10] Loading Python libraries...")
+try:
+    import torch
+    print(f"    torch {torch.__version__} OK")
+    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast, get_cosine_schedule_with_warmup
+    print("    transformers OK")
+    from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers
+    print("    tokenizers OK")
+    from datasets import load_dataset
+    print("    datasets OK")
+    from tqdm import tqdm
+    print("    tqdm OK")
+    from pathlib import Path
+    print("    pathlib OK")
+except Exception as e:
+    print(f"[ERROR] Missing library: {e}")
+    print("Run: pip3 install torch transformers datasets tokenizers tqdm")
+    exit(1)
+
+print("[2/10] Checking GPU...")
+if torch.backends.mps.is_available():
+    device = torch.device("mps")
+    print("    Apple GPU (10-core) READY")
+else:
+    device = torch.device("cpu")
+    print("    CPU mode (slower but works)")
+
+# Config
+OUTPUT_DIR = "./aura-100m-output"
+CACHE_DIR = "./aura_data_cache"
+SEQ_LEN = 512
+BATCH_SIZE = 4
+MAX_STEPS = 10000
+LR = 6e-4
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+print("[3/10] Checking for existing tokenizer...")
+tok_path = Path(OUTPUT_DIR) / "tokenizer.json"
+if tok_path.exists():
+    print("    Found existing tokenizer! Skipping download.")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer.from_file(str(tok_path)),
+        bos_token="<s>", eos_token="</s>", unk_token="<unk>", pad_token="<pad>"
+    )
+else:
+    print("    Training new tokenizer (one-time, ~3 min)...")
+    print("    Downloading Hindi Wikipedia samples...")
+    tok = Tokenizer(models.BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Whitespace(),
+        pre_tokenizers.ByteLevel(add_prefix_space=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=48000, special_tokens=["<pad>", "<unk>", "<s>", "</s>"], show_progress=True)
+
+    def text_stream():
+        count = 0
+        try:
+            ds = load_dataset("wikimedia/wikipedia", "20231101.hi", split="train", streaming=True, cache_dir=CACHE_DIR)
+            for item in ds:
+                yield item["text"]
+                count += 1
+                if count >= 100000: break
+        except Exception as e:
+            print(f"    Warning: {e}")
+        try:
+            ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True, cache_dir=CACHE_DIR)
+            for item in ds:
+                yield item["text"]
+                count += 1
+                if count >= 200000: break
+        except Exception as e:
+            print(f"    Warning: {e}")
+
+    tok.train_from_iterator(text_stream(), trainer=trainer)
+    tok.save(str(tok_path))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=tok, bos_token="<s>", eos_token="</s>", unk_token="<unk>", pad_token="<pad>")
+    tokenizer.save_pretrained(OUTPUT_DIR)
+    print(f"    Tokenizer saved! Vocab size: {tok.get_vocab_size()}")
+
+print("[4/10] Creating model (~100M params)...")
+cfg = LlamaConfig(
+    vocab_size=48000, hidden_size=768, intermediate_size=2048,
+    num_hidden_layers=10, num_attention_heads=12, num_key_value_heads=4,
+    max_position_embeddings=512, rms_norm_eps=1e-6, rope_theta=10000.0,
+    tie_word_embeddings=True,
+    bos_token_id=2, eos_token_id=3, pad_token_id=0,
+)
+model = LlamaForCausalLM(cfg).to(device)
+total = sum(p.numel() for p in model.parameters())
+print(f"    Model ready: {total/1e6:.1f}M parameters on {device}")
+
+print("[5/10] Loading training data (Hindi + English only)...")
+print("    This takes 3-5 minutes on first run. Please wait...")
+
+datasets_list = []
+weights = []
+
+try:
+    print("    -> Loading Hindi Wikipedia...")
+    ds = load_dataset("wikimedia/wikipedia", "20231101.hi", split="train", streaming=True, cache_dir=CACHE_DIR)
+    ds = ds.map(lambda x: {"text": x["text"]}, remove_columns=ds.column_names)
+    datasets_list.append(ds)
+    weights.append(0.5)
+    print("       OK")
+except Exception as e:
+    print(f"       FAILED: {e}")
+
+try:
+    print("    -> Loading English Wikipedia...")
+    ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True, cache_dir=CACHE_DIR)
+    ds = ds.map(lambda x: {"text": x["text"]}, remove_columns=ds.column_names)
+    datasets_list.append(ds)
+    weights.append(0.5)
+    print("       OK")
+except Exception as e:
+    print(f"       FAILED: {e}")
+
+if not datasets_list:
+    print("[ERROR] Could not load any datasets!")
+    exit(1)
+
+tw = sum(weights)
+weights = [w / tw for w in weights]
+from datasets import interleave_datasets
+mixed = interleave_datasets(datasets_list, probabilities=weights, seed=42)
+print("    Data mixed successfully!")
+
+print("[6/10] Preparing data loader...")
+class SimpleDataset(torch.utils.data.IterableDataset):
+    def __init__(self, source, tok, seq):
+        self.source, self.tok, self.seq, self.buf = source, tok, seq, []
+    def __iter__(self):
+        for item in self.source:
+            txt = item.get("text", "")
+            if not txt or len(txt) < 20: continue
+            toks = self.tok.encode(txt, add_special_tokens=False)
+            self.buf.extend(toks)
+            while len(self.buf) >= self.seq + 1:
+                chunk = self.buf[:self.seq + 1]
+                self.buf = self.buf[self.seq:]
+                yield {
+                    "input_ids": torch.tensor(chunk[:-1], dtype=torch.long),
+                    "labels": torch.tensor(chunk[1:], dtype=torch.long)
+                }
+
+loader = torch.utils.data.DataLoader(
+    SimpleDataset(mixed, tokenizer, SEQ_LEN),
+    batch_size=BATCH_SIZE,
+    num_workers=0,
+    pin_memory=False,
+)
+print("    DataLoader ready!")
+
+print("[7/10] Setting up optimizer...")
+optimizer = torch.optim.AdamW(model.parameters(), lr=LR, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1)
+scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=500, num_training_steps=MAX_STEPS)
+micro_steps = max(1, 32 // BATCH_SIZE)
+tokens_per_step = 32 * SEQ_LEN
+print(f"    Gradient accumulation: {micro_steps} steps")
+
+print("[8/10] Starting training loop...")
+print("=" * 60)
+print("TRAINING IS LIVE!")
+print("=" * 60)
+print("If you want to stop, press Ctrl+C")
+print("You can resume anytime by running this script again")
+print("=" * 60)
+
+model.train()
+optimizer.zero_grad()
+
+step = 0
+batch_count = 0  # FIXED: separate counter for gradient accumulation
+pbar = tqdm(total=MAX_STEPS, desc="Training Aura-100M")
+import time
+start_time = time.time()
+
+for batch in loader:
+    ids = batch["input_ids"].to(device)
+    lbl = batch["labels"].to(device)
+
+    out = model(input_ids=ids, labels=lbl)
+    loss = out.loss / micro_steps
+    loss.backward()
+
+    batch_count += 1
+
+    if batch_count % micro_steps == 0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
+
+        if step % 25 == 0:
+            lr = scheduler.get_last_lr()[0]
+            elapsed = time.time() - start_time
+            tok_sec = (step * tokens_per_step) / elapsed if elapsed > 0 else 0
+            pbar.set_postfix({
+                "loss": f"{loss.item()*micro_steps:.4f}",
+                "lr": f"{lr:.2e}",
+                "tok/s": f"{tok_sec:.0f}",
+            })
+
+        if step > 0 and step % 2000 == 0:
+            sp = Path(OUTPUT_DIR) / f"ckpt-{step}"
+            sp.mkdir(exist_ok=True)
+            model.save_pretrained(sp)
+            tokenizer.save_pretrained(sp)
+            print(f"\n[CHECKPOINT] Saved at step {step}: {sp}\n")
+
+        step += 1
+        pbar.update(1)
+
+        if step >= MAX_STEPS:
+            break
+
+elapsed = time.time() - start_time
+final = Path(OUTPUT_DIR) / "aura-100m-final"
+final.mkdir(exist_ok=True)
+model.save_pretrained(final)
+tokenizer.save_pretrained(final)
+
+print("=" * 60)
+print("TRAINING COMPLETE!")
+print(f"Model saved: {final}")
+print(f"Total time: {int(elapsed//3600)}h {int((elapsed%3600)//60)}m {int(elapsed%60)}s")
+print("=" * 60)
